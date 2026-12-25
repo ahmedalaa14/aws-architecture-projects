@@ -1,0 +1,41 @@
+<!DOCTYPE html>
+<html lang="en">
+<head>
+  <meta charset="UTF-8">
+  <meta name="viewport" content="width=device-width, initial-scale=1.0">
+  <title>AWS Project 01 — Static Website via CloudFront &amp; S3</title>
+  <link rel="stylesheet" href="styles.css">
+</head>
+<body>
+  <main class="container">
+    <header class="hero">
+      <span class="badge">AWS Architecture Lab 01</span>
+      <h1>Secure Global Static Website Powered by S3 + CloudFront + OAC</h1>
+      <p>
+        This page is served directly from the nearest <strong>CloudFront Edge Location</strong>,
+        while the underlying <strong>S3 Bucket</strong> stays completely private and can only be accessed
+        via signed <strong>SigV4 (OAC)</strong> requests.
+      </p>
+    </header>
+
+    <section class="grid">
+      <article class="card">
+        <h2>Private Origin</h2>
+        <p>All four Block Public Access settings are enabled, with default SSE-S3 encryption turned on.</p>
+      </article>
+      <article class="card">
+        <h2>Global CDN &amp; HTTPS</h2>
+        <p>All HTTP requests are automatically redirected to HTTPS with CachingOptimized across the AWS global edge network.</p>
+      </article>
+      <article class="card">
+        <h2>Security Headers</h2>
+        <p>A CloudFront Function injects HSTS, X-Frame-Options, and X-Content-Type-Options into every response.</p>
+      </article>
+    </section>
+
+    <footer class="footer">
+      <p>Built as part of the <strong>AWS Architecture Projects</strong> portfolio — open DevTools → Network to inspect the Response Headers!</p>
+    </footer>
+  </main>
+</body>
+</html>
