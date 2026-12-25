@@ -1,0 +1,217 @@
+AWSTemplateFormatVersion: '2010-09-09'
+Transform: AWS::Serverless-2016-10-31
+Description: >
+  Project 03: Serverless CRUD REST API using Cognito JWT Authorizer,
+  API Gateway HTTP API, Lambda (Python 3.12), DynamoDB with Streams, and SNS notifications.
+
+Parameters:
+  NotificationEmail:
+    Type: String
+    Default: ''
+    Description: Optional email address to receive SNS alerts when new tasks are created.
+
+Conditions:
+  HasNotificationEmail: !Not [!Equals [!Ref NotificationEmail, '']]
+
+Globals:
+  Function:
+    Runtime: python3.12
+    Timeout: 10
+    MemorySize: 256
+    Tracing: Active
+    Architectures:
+      - x86_64
+
+Resources:
+  # -------------------------
+  # Auth: Amazon Cognito
+  # -------------------------
+  TasksUserPool:
+    Type: AWS::Cognito::UserPool
+    Properties:
+      UserPoolName: !Sub '${AWS::StackName}-users'
+      AutoVerifiedAttributes:
+        - email
+      UsernameAttributes:
+        - email
+      Policies:
+        PasswordPolicy:
+          MinimumLength: 8
+          RequireUppercase: true
+          RequireLowercase: true
+          RequireNumbers: true
+          RequireSymbols: false
+
+  TasksUserPoolClient:
+    Type: AWS::Cognito::UserPoolClient
+    Properties:
+      ClientName: !Sub '${AWS::StackName}-client'
+      UserPoolId: !Ref TasksUserPool
+      GenerateSecret: false
+      ExplicitAuthFlows:
+        - ALLOW_USER_PASSWORD_AUTH
+        - ALLOW_USER_SRP_AUTH
+        - ALLOW_REFRESH_TOKEN_AUTH
+
+  # -------------------------
+  # Storage: DynamoDB + Stream
+  # -------------------------
+  TasksTable:
+    Type: AWS::DynamoDB::Table
+    Properties:
+      TableName: !Sub '${AWS::StackName}-tasks'
+      BillingMode: PAY_PER_REQUEST
+      AttributeDefinitions:
+        - AttributeName: PK
+          AttributeType: S
+        - AttributeName: SK
+          AttributeType: S
+        - AttributeName: status
+          AttributeType: S
+      KeySchema:
+        - AttributeName: PK
+          KeyType: HASH
+        - AttributeName: SK
+          KeyType: RANGE
+      GlobalSecondaryIndexes:
+        - IndexName: StatusIndex
+          KeySchema:
+            - AttributeName: PK
+              KeyType: HASH
+            - AttributeName: status
+              KeyType: RANGE
+          Projection:
+            ProjectionType: ALL
+      StreamSpecification:
+        StreamViewType: NEW_AND_OLD_IMAGES
+      SSESpecification:
+        SSEEnabled: true
+
+  # -------------------------
+  # Notifications: Amazon SNS
+  # -------------------------
+  NewTaskTopic:
+    Type: AWS::SNS::Topic
+    Properties:
+      TopicName: !Sub '${AWS::StackName}-new-tasks'
+
+  NewTaskEmailSubscription:
+    Type: AWS::SNS::Subscription
+    Condition: HasNotificationEmail
+    Properties:
+      TopicArn: !Ref NewTaskTopic
+      Protocol: email
+      Endpoint: !Ref NotificationEmail
+
+  # -------------------------
+  # API Gateway HTTP API
+  # -------------------------
+  TasksHttpApi:
+    Type: AWS::Serverless::HttpApi
+    Properties:
+      CorsConfiguration:
+        AllowOrigins:
+          - '*'
+        AllowMethods:
+          - GET
+          - POST
+          - PUT
+          - DELETE
+          - OPTIONS
+        AllowHeaders:
+          - Authorization
+          - Content-Type
+      Auth:
+        DefaultAuthorizer: CognitoJwtAuthorizer
+        Authorizers:
+          CognitoJwtAuthorizer:
+            IdentitySource: $request.header.Authorization
+            JwtConfiguration:
+              issuer: !Sub 'https://cognito-idp.${AWS::Region}.amazonaws.com/${TasksUserPool}'
+              audience:
+                - !Ref TasksUserPoolClient
+
+  # -------------------------
+  # Compute: Lambda Functions
+  # -------------------------
+  TasksFunction:
+    Type: AWS::Serverless::Function
+    Properties:
+      CodeUri: src/
+      Handler: handlers.tasks.lambda_handler
+      Environment:
+        Variables:
+          TABLE_NAME: !Ref TasksTable
+      Policies:
+        - DynamoDBCrudPolicy:
+            TableName: !Ref TasksTable
+      Events:
+        ListTasks:
+          Type: HttpApi
+          Properties:
+            ApiId: !Ref TasksHttpApi
+            Path: /tasks
+            Method: GET
+        CreateTask:
+          Type: HttpApi
+          Properties:
+            ApiId: !Ref TasksHttpApi
+            Path: /tasks
+            Method: POST
+        GetTask:
+          Type: HttpApi
+          Properties:
+            ApiId: !Ref TasksHttpApi
+            Path: /tasks/{taskId}
+            Method: GET
+        UpdateTask:
+          Type: HttpApi
+          Properties:
+            ApiId: !Ref TasksHttpApi
+            Path: /tasks/{taskId}
+            Method: PUT
+        DeleteTask:
+          Type: HttpApi
+          Properties:
+            ApiId: !Ref TasksHttpApi
+            Path: /tasks/{taskId}
+            Method: DELETE
+
+  StreamNotifierFunction:
+    Type: AWS::Serverless::Function
+    Properties:
+      CodeUri: src/
+      Handler: handlers.stream_notifier.lambda_handler
+      Environment:
+        Variables:
+          TOPIC_ARN: !Ref NewTaskTopic
+      Policies:
+        - SNSPublishMessagePolicy:
+            TopicName: !GetAtt NewTaskTopic.TopicName
+      Events:
+        TasksStream:
+          Type: DynamoDB
+          Properties:
+            Stream: !GetAtt TasksTable.StreamArn
+            StartingPosition: LATEST
+            BatchSize: 10
+            FilterCriteria:
+              Filters:
+                - Pattern: '{"eventName": ["INSERT"]}'
+
+Outputs:
+  ApiUrl:
+    Description: Base URL for the HTTP API
+    Value: !Sub 'https://${TasksHttpApi}.execute-api.${AWS::Region}.amazonaws.com'
+  UserPoolId:
+    Description: Cognito User Pool ID
+    Value: !Ref TasksUserPool
+  UserPoolClientId:
+    Description: Cognito User Pool App Client ID
+    Value: !Ref TasksUserPoolClient
+  TableName:
+    Description: DynamoDB table name
+    Value: !Ref TasksTable
+  SnsTopicArn:
+    Description: SNS Topic ARN for new task notifications
+    Value: !Ref NewTaskTopic
