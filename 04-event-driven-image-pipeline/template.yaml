@@ -1,0 +1,210 @@
+AWSTemplateFormatVersion: '2010-09-09'
+Transform: AWS::Serverless-2016-10-31
+Description: >
+  Project 04: Event-Driven Media Processing Pipeline using S3 -> EventBridge ->
+  SQS (with DLQ) -> Idempotent Lambda Worker (ReportBatchItemFailures) ->
+  Processed S3 + DynamoDB + CloudWatch DLQ Alarm -> SNS.
+
+Parameters:
+  AlertEmail:
+    Type: String
+    Default: ''
+    Description: Optional email address for CloudWatch DLQ alarm notifications.
+
+Conditions:
+  HasAlertEmail: !Not [!Equals [!Ref AlertEmail, '']]
+
+Resources:
+  # -------------------------
+  # Storage: Raw & Processed S3
+  # -------------------------
+  RawBucket:
+    Type: AWS::S3::Bucket
+    Properties:
+      BucketName: !Sub '${AWS::StackName}-raw-${AWS::AccountId}-${AWS::Region}'
+      PublicAccessBlockConfiguration:
+        BlockPublicAcls: true
+        BlockPublicPolicy: true
+        IgnorePublicAcls: true
+        RestrictPublicBuckets: true
+      BucketEncryption:
+        ServerSideEncryptionConfiguration:
+          - ServerSideEncryptionByDefault:
+              SSEAlgorithm: AES256
+      NotificationConfiguration:
+        EventBridgeConfiguration:
+          EventBridgeEnabled: true
+
+  ProcessedBucket:
+    Type: AWS::S3::Bucket
+    Properties:
+      BucketName: !Sub '${AWS::StackName}-processed-${AWS::AccountId}-${AWS::Region}'
+      PublicAccessBlockConfiguration:
+        BlockPublicAcls: true
+        BlockPublicPolicy: true
+        IgnorePublicAcls: true
+        RestrictPublicBuckets: true
+      BucketEncryption:
+        ServerSideEncryptionConfiguration:
+          - ServerSideEncryptionByDefault:
+              SSEAlgorithm: AES256
+
+  # -------------------------
+  # Messaging: SQS + DLQ
+  # -------------------------
+  MediaProcessingDLQ:
+    Type: AWS::SQS::Queue
+    Properties:
+      QueueName: !Sub '${AWS::StackName}-dlq'
+      MessageRetentionPeriod: 1209600 # 14 days
+
+  MediaProcessingQueue:
+    Type: AWS::SQS::Queue
+    Properties:
+      QueueName: !Sub '${AWS::StackName}-queue'
+      # Best practice: VisibilityTimeout >= 6 * Lambda Timeout (6 * 30s = 180s)
+      VisibilityTimeout: 180
+      RedrivePolicy:
+        deadLetterTargetArn: !GetAtt MediaProcessingDLQ.Arn
+        maxReceiveCount: 3
+
+  MediaProcessingQueuePolicy:
+    Type: AWS::SQS::QueuePolicy
+    Properties:
+      Queues:
+        - !Ref MediaProcessingQueue
+      PolicyDocument:
+        Version: '2012-10-17'
+        Statement:
+          - Sid: AllowEventBridgeSendMessage
+            Effect: Allow
+            Principal:
+              Service: events.amazonaws.com
+            Action: sqs:SendMessage
+            Resource: !GetAtt MediaProcessingQueue.Arn
+            Condition:
+              ArnEquals:
+                aws:SourceArn: !GetAtt S3ObjectCreatedRule.Arn
+
+  # -------------------------
+  # Routing: EventBridge Rule
+  # -------------------------
+  S3ObjectCreatedRule:
+    Type: AWS::Events::Rule
+    Properties:
+      Name: !Sub '${AWS::StackName}-s3-created'
+      Description: Route S3 Object Created events from RawBucket to SQS
+      EventPattern:
+        source:
+          - aws.s3
+        detail-type:
+          - Object Created
+        detail:
+          bucket:
+            name:
+              - !Ref RawBucket
+      State: ENABLED
+      Targets:
+        - Id: SendToMediaQueue
+          Arn: !GetAtt MediaProcessingQueue.Arn
+
+  # -------------------------
+  # State: DynamoDB Jobs Table
+  # -------------------------
+  MediaJobsTable:
+    Type: AWS::DynamoDB::Table
+    Properties:
+      TableName: !Sub '${AWS::StackName}-jobs'
+      BillingMode: PAY_PER_REQUEST
+      AttributeDefinitions:
+        - AttributeName: object_key
+          AttributeType: S
+      KeySchema:
+        - AttributeName: object_key
+          KeyType: HASH
+      SSESpecification:
+        SSEEnabled: true
+
+  # -------------------------
+  # Compute: Lambda Worker
+  # -------------------------
+  MediaProcessorFunction:
+    Type: AWS::Serverless::Function
+    Properties:
+      CodeUri: src/
+      Handler: worker.processor.lambda_handler
+      Runtime: python3.12
+      Timeout: 30
+      MemorySize: 256
+      Tracing: Active
+      Environment:
+        Variables:
+          PROCESSED_BUCKET: !Ref ProcessedBucket
+          JOBS_TABLE: !Ref MediaJobsTable
+      Policies:
+        - S3ReadPolicy:
+            BucketName: !Ref RawBucket
+        - S3WritePolicy:
+            BucketName: !Ref ProcessedBucket
+        - DynamoDBCrudPolicy:
+            TableName: !Ref MediaJobsTable
+      Events:
+        SqsBatchTrigger:
+          Type: SQS
+          Properties:
+            Queue: !GetAtt MediaProcessingQueue.Arn
+            BatchSize: 5
+            FunctionResponseTypes:
+              - ReportBatchItemFailures
+
+  # -------------------------
+  # Observability: DLQ Alarm + SNS
+  # -------------------------
+  AlertTopic:
+    Type: AWS::SNS::Topic
+    Properties:
+      TopicName: !Sub '${AWS::StackName}-dlq-alerts'
+
+  AlertEmailSubscription:
+    Type: AWS::SNS::Subscription
+    Condition: HasAlertEmail
+    Properties:
+      TopicArn: !Ref AlertTopic
+      Protocol: email
+      Endpoint: !Ref AlertEmail
+
+  DLQVisibleMessagesAlarm:
+    Type: AWS::CloudWatch::Alarm
+    Properties:
+      AlarmName: !Sub '${AWS::StackName}-dlq-not-empty'
+      AlarmDescription: Fires whenever any failed media job lands in the Dead-Letter Queue
+      Namespace: AWS/SQS
+      MetricName: ApproximateNumberOfMessagesVisible
+      Dimensions:
+        - Name: QueueName
+          Value: !GetAtt MediaProcessingDLQ.QueueName
+      Statistic: Sum
+      Period: 60
+      EvaluationPeriods: 1
+      Threshold: 1
+      ComparisonOperator: GreaterThanOrEqualToThreshold
+      AlarmActions:
+        - !Ref AlertTopic
+      TreatMissingData: notBreaching
+
+Outputs:
+  RawBucketName:
+    Description: Upload raw files here to trigger the pipeline
+    Value: !Ref RawBucket
+  ProcessedBucketName:
+    Description: Processed artifacts and summaries are written here
+    Value: !Ref ProcessedBucket
+  QueueUrl:
+    Description: Main SQS processing queue URL
+    Value: !Ref MediaProcessingQueue
+  DlqUrl:
+    Description: Dead-letter queue URL for failed items
+    Value: !Ref MediaProcessingDLQ
+  JobsTableName:
+    Description: DynamoDB idempotency & metadata table
+    Value: !Ref MediaJobsTable
